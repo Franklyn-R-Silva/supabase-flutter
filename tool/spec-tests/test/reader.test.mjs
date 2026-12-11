@@ -174,6 +174,36 @@ test("a call in a line comment is not read", () => {
   assert.deepEqual(read(text), [{ id: "a.b.c.two", state: "implemented", backend: "stack" }]);
 });
 
+test("a call in a block comment, nested or not, or in a string is not read", () => {
+  const text = `
+  /*
+  specTest('a.b.c.one', () {});
+  /* specTest('a.b.c.two', () {}); */
+  */
+  final s = '''
+  specTest('a.b.c.three', () {});
+  ''';
+  specTest('a.b.c.four', /* /* note */ */ skip: SpecSkip.pending('SDK-123'), () {});
+`;
+  assert.deepEqual(read(text), [
+    { id: "a.b.c.four", state: "pending", detail: "SDK-123", backend: "stack" },
+  ]);
+});
+
+test("an interpolation does not end the string it is in", () => {
+  const text = `
+  specTest('a.b.c.one', () {
+    final text = '\${response['((']} \${{'a': '}'}['a']}';
+    final raw = r'\${';
+  });
+  specTest('a.b.c.two', mock: true, () {});
+`;
+  assert.deepEqual(read(text), [
+    { id: "a.b.c.one", state: "implemented", backend: "stack" },
+    { id: "a.b.c.two", state: "implemented", backend: "mock" },
+  ]);
+});
+
 test("a spec test in a group is read", () => {
   const text = `
   group('on two devices', () {
