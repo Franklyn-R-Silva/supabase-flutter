@@ -2,9 +2,82 @@
 // The sync in `tool/spec-tests` adds stubs and owns the link above each test.
 // Everything else is yours.
 
+import 'package:http/http.dart' show ClientException;
+import 'package:supabase_auth/supabase_auth.dart';
 import 'package:supabase_test/spec_test.dart';
+import 'package:supabase_test/supabase_test.dart';
+import 'package:test/test.dart';
+
+const _logout = '/auth/v1/logout';
+const _token = '/auth/v1/token';
+
+/// The error the Auth server answered with [statusCode] and, when given,
+/// [errorCode].
+Matcher _isServerError(int statusCode, [String? errorCode]) =>
+    isA<SupabaseApiException>()
+        .having((error) => error.statusCode, 'statusCode', statusCode)
+        .having((error) => error.errorCode, 'errorCode', errorCode ?? anything);
+
+/// The error of a sign-out whose token refresh the server rejected with
+/// [statusCode] and [errorCode].
+Matcher _isRefreshRejected(int statusCode, String errorCode) =>
+    isA<AuthSessionsNotRevokedException>().having(
+      (error) => error.cause,
+      'cause',
+      _isServerError(statusCode, errorCode),
+    );
 
 void main() {
+  // The client of a mocked test, set up by signIn.
+  late MockSupabaseHttpClient http;
+  late AuthClient auth;
+  late List<SignOutReason?> signOuts;
+
+  /// Signs in a client that a mock server answers, with an access token that
+  /// [expired] an hour ago or is valid for an hour, and records the reason of
+  /// each sign-out event.
+  Future<void> signIn({bool expired = false}) async {
+    http = MockSupabaseHttpClient();
+    auth = AuthClient(
+      url: 'http://localhost:9999/auth/v1',
+      httpClient: http,
+      autoRefreshToken: false,
+      asyncStorage: MemoryAuthAsyncStorage(),
+      // A failed token refresh fails at once, without the backoff.
+      retryOptions: const SupabaseRetryOptions(enabled: false),
+    );
+    addTearDown(auth.dispose);
+    if (expired) {
+      final exp = DateTime.now().subtract(const Duration(hours: 1));
+      final accessToken = unsignedTestJwt({
+        'sub': testUserId,
+        'exp': exp.millisecondsSinceEpoch ~/ 1000,
+      });
+      auth.signInWithSession(
+        Session.fromJson(testSessionResponseJson(accessToken: accessToken)),
+      );
+    } else {
+      await signInTestUser(auth);
+    }
+    signOuts = [];
+    auth.onAuthStateChange.listen((state) {
+      if (state is AuthSignedOut) signOuts.add(state.reason);
+    });
+  }
+
+  /// Answers the requests to [path] with [statusCode] and an error body that
+  /// carries [errorCode].
+  void answer(String path, int statusCode, [String? errorCode]) => http.stub(
+    {'code': ?errorCode, 'message': 'Answered with $statusCode'},
+    method: HttpMethod.post,
+    path: path,
+    statusCode: statusCode,
+  );
+
+  /// Fails the requests to [path] the way a lost network does.
+  void failNetwork(String path) =>
+      http.stubError(ClientException('Network is unreachable'), path: path);
+
   // https://github.com/supabase/sdk/blob/9066f3ff4f7bd6cb848412f9cbdc8cc2de85453a/packages/capability-matrix/specs/auth/session/sign_out.md?plain=1#L352
   specTest(
     'auth.session.sign_out.default_scope_is_sent',
@@ -207,9 +280,15 @@ void main() {
   specTest(
     'auth.session.sign_out.local_403_bad_jwt',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      answer(_logout, 403, 'bad_jwt');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(403, 'bad_jwt')),
+      );
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -217,9 +296,15 @@ void main() {
   specTest(
     'auth.session.sign_out.local_400_bad_jwt',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      answer(_logout, 400, 'bad_jwt');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(400, 'bad_jwt')),
+      );
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -227,9 +312,15 @@ void main() {
   specTest(
     'auth.session.sign_out.local_401_no_authorization',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      answer(_logout, 401, 'no_authorization');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(401, 'no_authorization')),
+      );
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -237,9 +328,15 @@ void main() {
   specTest(
     'auth.session.sign_out.local_404',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      answer(_logout, 404);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(404)),
+      );
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -247,9 +344,15 @@ void main() {
   specTest(
     'auth.session.sign_out.local_500',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      answer(_logout, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(500)),
+      );
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -257,9 +360,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_403_bad_jwt',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 403, 'bad_jwt');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(403, 'bad_jwt')),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -267,9 +379,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_400_bad_jwt',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 400, 'bad_jwt');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(400, 'bad_jwt')),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -277,9 +398,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_401_no_authorization',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 401, 'no_authorization');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(401, 'no_authorization')),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -287,9 +417,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_404',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 404);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(404)),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -297,9 +436,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_500',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(500)),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -307,9 +455,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_403_bad_jwt',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 403, 'bad_jwt');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isServerError(403, 'bad_jwt')),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -317,9 +474,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_400_bad_jwt',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 400, 'bad_jwt');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isServerError(400, 'bad_jwt')),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -327,9 +493,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_401_no_authorization',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 401, 'no_authorization');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isServerError(401, 'no_authorization')),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -337,9 +512,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_404',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 404);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isServerError(404)),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -347,9 +531,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_500',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      answer(_logout, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isServerError(500)),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -357,9 +550,15 @@ void main() {
   specTest(
     'auth.session.sign_out.local_network_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      failNetwork(_logout);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(isA<AuthRetryableFetchException>()),
+      );
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -367,9 +566,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_network_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      failNetwork(_logout);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(isA<AuthRetryableFetchException>()),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -377,9 +585,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_network_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      final session = auth.currentSession;
+      failNetwork(_logout);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(isA<AuthRetryableFetchException>()),
+      );
+      await pumpEventQueue();
+      expect(auth.currentSession, session);
+      expect(signOuts, isEmpty);
     },
   );
 
@@ -387,9 +604,16 @@ void main() {
   specTest(
     'auth.session.sign_out.global_retry_after_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn();
+      http.stubStatuses([500, 204], method: HttpMethod.post, path: _logout);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(500)),
+      );
+      await auth.signOut(scope: SignOutScope.global);
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -406,9 +630,21 @@ void main() {
   specTest(
     'auth.session.sign_out.global_expired_token',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      http.stubSignIn();
+      answer(_logout, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(500)),
+      );
+      final session = auth.currentSession;
+      expect(session?.isExpired, isFalse);
+      expect(
+        http.requestsTo(_logout).single.headers['authorization'],
+        'Bearer ${session?.accessToken}',
+      );
     },
   );
 
@@ -506,9 +742,13 @@ void main() {
   specTest(
     'auth.session.sign_out.local_refresh_session_not_found',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 400, 'session_not_found');
+
+      await auth.signOut(scope: SignOutScope.local);
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -516,9 +756,16 @@ void main() {
   specTest(
     'auth.session.sign_out.local_refresh_429',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 429, 'over_request_rate_limit');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(429, 'over_request_rate_limit')),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -526,9 +773,16 @@ void main() {
   specTest(
     'auth.session.sign_out.local_refresh_500',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(_isServerError(500)),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -536,9 +790,16 @@ void main() {
   specTest(
     'auth.session.sign_out.local_refresh_network_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      failNetwork(_token);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.local),
+        throwsA(isA<AuthRetryableFetchException>()),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
     },
   );
 
@@ -546,9 +807,18 @@ void main() {
   specTest(
     'auth.session.sign_out.global_refresh_session_not_found',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 400, 'session_not_found');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isRefreshRejected(400, 'session_not_found')),
+      );
+      await pumpEventQueue();
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
+      expect(signOuts, [SignOutReason.userInitiated]);
     },
   );
 
@@ -558,7 +828,17 @@ void main() {
     mock: true,
     skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 429, 'over_request_rate_limit');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isRefreshRejected(429, 'over_request_rate_limit')),
+      );
+      await pumpEventQueue();
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
+      expect(signOuts, [SignOutReason.userInitiated]);
     },
   );
 
@@ -566,9 +846,18 @@ void main() {
   specTest(
     'auth.session.sign_out.others_refresh_session_not_found',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 400, 'session_not_found');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isRefreshRejected(400, 'session_not_found')),
+      );
+      await pumpEventQueue();
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
+      expect(signOuts, [SignOutReason.sessionExpired]);
     },
   );
 
@@ -578,7 +867,17 @@ void main() {
     mock: true,
     skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      answer(_token, 429, 'over_request_rate_limit');
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isRefreshRejected(429, 'over_request_rate_limit')),
+      );
+      await pumpEventQueue();
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, isNull);
+      expect(signOuts, [SignOutReason.sessionExpired]);
     },
   );
 
@@ -586,9 +885,17 @@ void main() {
   specTest(
     'auth.session.sign_out.global_refresh_500',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      final session = auth.currentSession;
+      answer(_token, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(_isServerError(500)),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, session);
     },
   );
 
@@ -596,9 +903,17 @@ void main() {
   specTest(
     'auth.session.sign_out.global_refresh_network_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      final session = auth.currentSession;
+      failNetwork(_token);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.global),
+        throwsA(isA<AuthRetryableFetchException>()),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, session);
     },
   );
 
@@ -606,9 +921,17 @@ void main() {
   specTest(
     'auth.session.sign_out.others_refresh_500',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      final session = auth.currentSession;
+      answer(_token, 500);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(_isServerError(500)),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, session);
     },
   );
 
@@ -616,9 +939,17 @@ void main() {
   specTest(
     'auth.session.sign_out.others_refresh_network_failure',
     mock: true,
-    skip: SpecSkip.notImplemented,
     () async {
-      specTestNotImplemented();
+      await signIn(expired: true);
+      final session = auth.currentSession;
+      failNetwork(_token);
+
+      await expectLater(
+        auth.signOut(scope: SignOutScope.others),
+        throwsA(isA<AuthRetryableFetchException>()),
+      );
+      expect(http.requestsTo(_logout), isEmpty);
+      expect(auth.currentSession, session);
     },
   );
 
